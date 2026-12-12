@@ -1,0 +1,12 @@
+# Only the public notes and their datasets belong here.
+/*
+!/.gitignore
+!/README.md
+!/docs/
+/docs/*
+!/docs/EVIDENCE.md
+!/docs/REGIONS_DIFFERENCES.md
+!/docs/data/
+/docs/data/*
+!/docs/data/*.csv
+!/docs/data/*.json

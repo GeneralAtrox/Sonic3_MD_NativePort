@@ -1,0 +1,50 @@
+[
+  {
+    "zone": "Angel Island",
+    "zone_id": 0,
+    "frames": 1950,
+    "native": 29090500,
+    "fallbacks": 0,
+    "frame_hash": "b7997595"
+  },
+  {
+    "zone": "Hydrocity",
+    "zone_id": 1,
+    "frames": 1950,
+    "native": 29463755,
+    "fallbacks": 0,
+    "frame_hash": "cb398cf5"
+  },
+  {
+    "zone": "Marble Garden",
+    "zone_id": 2,
+    "frames": 1950,
+    "native": 29188982,
+    "fallbacks": 0,
+    "frame_hash": "b699f4c1"
+  },
+  {
+    "zone": "Carnival Night",
+    "zone_id": 3,
+    "frames": 1950,
+    "native": 29196356,
+    "fallbacks": 0,
+    "frame_hash": "1ed597b5"
+  },
+  {
+    "zone": "IceCap",
+    "zone_id": 5,
+    "frames": 1950,
+    "native": 29056946,
+    "fallbacks": 0,
+    "frame_hash": "0cef52b1"
+  },
+  {
+    "zone": "Launch Base",
+    "zone_id": 6,
+    "frames": 1950,
+    "native": 29057125,
+    "fallbacks": 0,
+    "frame_hash": "9b4652dd"
+  }
+]
