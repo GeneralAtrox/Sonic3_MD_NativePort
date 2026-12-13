@@ -1,0 +1,398 @@
+// SDL3 window, display sizing and event delivery on the window thread.
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#include <SDL3/SDL.h>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <string>
+#include "host.h"
+#include "level_edit.h"
+#include "rewind.h"
+#include "present.h"
+#include "game_log.h"
+#include "host_internal.hpp"
+#include "host_place.h"
+#include "controls.hpp"
+
+namespace {
+
+// A kit without a declared picture still needs a nonzero unit for window placement.
+int base_w() { return port_console.native_w && port_console.native_h ? static_cast<int>(port_console.native_w) : 640; }
+int base_h() { return port_console.native_w && port_console.native_h ? static_cast<int>(port_console.native_h) : 480; }
+
+SDL_Window *g_window;
+std::string g_title;
+bool g_windowed, g_fit, g_paused;
+unsigned g_axis_hz, g_axes, g_received;
+Uint64 g_axis_start;
+int g_scale;          // --window Nx (0: not used)
+int g_win_w, g_win_h; // --window WxH: the client size asked for (0: fit or Nx)
+host::Prefs g_prefs;
+unsigned g_frames, g_count_blanks; // frames shown and port_vblank_count() since g_count_start (frame_counter)
+Uint64 g_count_start;
+
+bool parse_size(const char *v, int *w, int *h)
+{
+    char *end;
+    unsigned long x = std::strtoul(v, &end, 10);
+    if (*end != 'x' && *end != 'X') return false;
+    unsigned long y = std::strtoul(end + 1, &end, 10);
+    if (*end || x < 64 || y < 48 || x > 16384 || y > 16384) return false;
+    *w = static_cast<int>(x);
+    *h = static_cast<int>(y);
+    return true;
+}
+
+PlaceRect work_area(HWND hwnd)
+{
+    MONITORINFO mi{};
+    mi.cbSize = sizeof mi;
+    if (hwnd && GetMonitorInfo(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &mi))
+        return {mi.rcWork.left, mi.rcWork.top, mi.rcWork.right - mi.rcWork.left, mi.rcWork.bottom - mi.rcWork.top};
+    SDL_DisplayID display = g_window ? SDL_GetDisplayForWindow(g_window) : SDL_GetPrimaryDisplay();
+    SDL_Rect r{0, 0, 1280, 960};
+    if (!SDL_GetDisplayUsableBounds(display, &r)) port_log("host: no usable display area: %s\n", SDL_GetError());
+    return {r.x, r.y, r.w, r.h};
+}
+
+void chrome_size(HWND hwnd, int *cw, int *ch)
+{
+    RECT o{}, c{};
+    *cw = *ch = 0;
+    if (!hwnd || !GetWindowRect(hwnd, &o) || !GetClientRect(hwnd, &c)) return;
+    *cw = (o.right - o.left) - (c.right - c.left);
+    *ch = (o.bottom - o.top) - (c.bottom - c.top);
+}
+
+void client_size(PlaceRect area, int cw, int ch, int *w, int *h)
+{
+    if (g_win_w) {
+        *w = g_win_w;
+        *h = g_win_h;
+    } else {
+        int most = place_fit_scale(area, cw, ch, base_w(), base_h());
+        int n = g_fit || g_scale > most ? most : g_scale;
+        if (n < 1) n = 1;
+        *w = base_w() * n;
+        *h = base_h() * n;
+    }
+    place_client(area, cw, ch, w, h);
+}
+
+void place_window(bool restore = false)
+{
+    HWND hwnd = static_cast<HWND>(host_window_hwnd());
+    if (hwnd && IsZoomed(hwnd)) { if (!restore) return; ShowWindow(hwnd, SW_RESTORE); }
+    int cw, ch, w = 0, h = 0;
+    for (int pass = 0; pass < 2; pass++) {
+        chrome_size(hwnd, &cw, &ch);
+        client_size(work_area(hwnd), cw, ch, &w, &h);
+        if (!host::bar_size(hwnd, w + cw, h + ch)) SDL_SetWindowSize(g_window, w, h); // the bar's frame is not SDL's
+        SDL_SyncWindow(g_window);
+    }
+    chrome_size(hwnd, &cw, &ch);
+    int x, y;
+    place_origin(work_area(hwnd), w + cw, h + ch, &x, &y);
+    if (hwnd) SetWindowPos(hwnd, nullptr, x, y, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+    else SDL_SetWindowPosition(g_window, x, y);
+    SDL_SyncWindow(g_window);
+}
+
+std::string window_setting()
+{
+    if (!g_windowed) return "full";
+    if (g_fit) return "fit";
+    if (g_scale) return std::to_string(g_scale) + "x";
+    return std::to_string(g_win_w) + "x" + std::to_string(g_win_h);
+}
+
+void set_title(const char *extra)
+{
+    std::string t = g_title;
+    for (const char *x : {extra, port_speed_label()}) if (x && *x) t += std::string(" - ") + x; // then fast forward's (speed.c)
+    SDL_SetWindowTitle(g_window, t.c_str());
+}
+
+// The title bar's " - extra" (host_window_title_extra, below): two buffers, the one shown and the one a writer fills
+char g_extra[2][96];
+volatile LONG g_extra_at, g_extra_gen;
+LONG g_extra_shown, g_speed_shown; // and fast forward's label's (speed.c port_speed_gen)
+volatile DWORD g_pump_thread; // the window's thread, the one in gfx_pump
+const char *title_extra(void) { return g_extra[g_extra_at]; }
+
+void set_paused(bool on)
+{
+    audio_hold(AUDIO_PAUSE, on);
+    g_paused = on;
+    set_title(on ? "paused" : title_extra());
+    port_log("host: %s\n", on ? "paused (window not focused)" : "resumed");
+}
+
+void handle(const SDL_Event &e)
+{
+    if (controls::event(e)) return;
+    switch (e.type) {
+    case SDL_EVENT_QUIT:
+    case SDL_EVENT_WINDOW_CLOSE_REQUESTED:
+        game_log_line("window: close requested (the user closed the window)");
+        port_exit("the window was closed", 0);
+        break;
+    case SDL_EVENT_WINDOW_MINIMIZED: game_log_line("window: minimized"); break;
+    case SDL_EVENT_WINDOW_RESTORED: game_log_line("window: restored"); break;
+    case SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED:
+        if (e.window.data1 > 0 && e.window.data2 > 0) {
+            port_log("host: output %dx%d\n", e.window.data1, e.window.data2);
+            game_log_line("window: resized, output %dx%d", e.window.data1, e.window.data2);
+            gfx_lock();
+            host::output_resize(static_cast<unsigned>(e.window.data1), static_cast<unsigned>(e.window.data2));
+            gfx_unlock();
+        }
+        break;
+    case SDL_EVENT_KEY_DOWN:
+        host_text_key(static_cast<int>(e.key.key), static_cast<int>(e.key.mod)); // a console's own text field (host_text.cpp)
+        break;
+    case SDL_EVENT_MOUSE_BUTTON_DOWN: case SDL_EVENT_MOUSE_BUTTON_UP: case SDL_EVENT_MOUSE_MOTION: case SDL_EVENT_MOUSE_WHEEL:
+    case SDL_EVENT_TEXT_INPUT: host::mouse_event(e); break; // the mouse, and the game's typing (host_mouse.cpp)
+    case SDL_EVENT_WINDOW_FOCUS_LOST:
+        input_kbm_focus_lost(), controls::release();
+        host::mouse_capture_sync(); // lets go of the pointer
+        port_log("host: window lost the focus (the keyboard is not read)\n");
+        game_log_line("window: lost the focus (the keyboard is not read)");
+        if (g_prefs.mute_unfocused) audio_set_volume(audio_volume(), 1);
+        if (g_prefs.pause_unfocused) set_paused(true);
+        break;
+    case SDL_EVENT_WINDOW_FOCUS_GAINED:
+        port_log("host: window focused\n");
+        input_kbm_focus_gained();
+        host::mouse_capture_sync();
+        game_log_line("window: focused");
+        audio_set_volume(audio_volume(), 0);
+        if (g_paused) set_paused(false);
+        break;
+    default: break;
+    }
+}
+
+bool on_off(const char *value) { return std::strcmp(value, "off") != 0 && std::strcmp(value, "0") != 0; }
+} // namespace
+
+namespace host {
+Prefs &prefs() { return g_prefs; }
+void window_replace() { if (g_window && g_windowed) place_window(); }
+bool window_fullscreen() { return g_window && !g_windowed; }
+SDL_Window *window() { return g_window; }
+std::string window_size_setting() { return window_setting(); }
+
+void window_set_fullscreen(bool on)
+{
+    if (!SDL_SetWindowFullscreen(g_window, on)) {
+        port_log("host: full screen %s failed: %s\n", on ? "on" : "off", SDL_GetError());
+        return;
+    }
+    g_windowed = !on;
+    menu_show(!on);
+    if (!on) place_window();
+    resolution_apply();
+    port_log("host: %s\n", on ? "full screen" : "windowed");
+    game_log_line("window: %s", on ? "full screen" : "windowed");
+    settings_set("window", window_setting());
+}
+
+void window_set_size(const std::string &value)
+{
+    if (!g_windowed || !host_window_option("--window", value.c_str())) return;
+    place_window(true); // a size picked: a maximised window is restored to it
+    settings_set("window", window_setting());
+}
+
+void mouse_capture_sync()
+{
+    if (!g_window) return;
+    bool want = host::mouse_capture_want(g_window); // the layout's, or the game's look (host_mouse.cpp)
+    if (want != SDL_GetWindowRelativeMouseMode(g_window)) SDL_SetWindowRelativeMouseMode(g_window, want);
+}
+
+} // namespace host
+
+extern "C" int host_window_option(const char *arg, const char *value)
+{
+    if (!std::strcmp(arg, "--axis-hz") && value) {
+        unsigned hz = static_cast<unsigned>(std::strtoul(value, nullptr, 10));
+        g_axis_hz = hz <= 1000 ? hz : 0;
+        return 2;
+    }
+    if (int n = controls::option(arg, value)) return n;
+    if (int n = level_edit_option(arg, value)) return n; // --level-edit-* (level_edit.cpp)
+    if (int n = host::window_options(arg, value)) return n; // --menu-bar (host_bar.cpp), --fullscreen-mode (host_resolution.cpp)
+    if (!value) return 0;
+    bool *pref = !std::strcmp(arg, "--fps-counter")       ? &g_prefs.fps_counter
+                 : !std::strcmp(arg, "--pause-unfocused") ? &g_prefs.pause_unfocused
+                 : !std::strcmp(arg, "--mute-unfocused")  ? &g_prefs.mute_unfocused
+                                                          : nullptr;
+    if (pref) return *pref = on_off(value), 2;
+    if (std::strcmp(arg, "--window")) return 0;
+    if (!std::strcmp(value, "full")) {
+        g_windowed = false;
+        return 2;
+    }
+    char *end;
+    long n = std::strtol(value, &end, 10);
+    bool fit = !std::strcmp(value, "fit"), scale = (*end == 'x' || *end == 'X') && !end[1] && n >= 1 && n <= 16;
+    int w = 0, h = 0;
+    if (!fit && !scale && !parse_size(value, &w, &h)) return 0;
+    g_fit = fit;
+    g_scale = scale ? static_cast<int>(n) : 0;
+    g_win_w = w;
+    g_win_h = h;
+    g_windowed = true;
+    return 2;
+}
+
+extern "C" int host_window_open(const char *title, unsigned *w, unsigned *h, int *fullscreen)
+{
+    host_app_identity(title); // the game's name for the taskbar and the window class (host_app_name.cpp)
+    // the gamepad keeps working while another window has the focus (another app, a second screen); SDL reads it released
+    SDL_SetHint(SDL_HINT_JOYSTICK_ALLOW_BACKGROUND_EVENTS, input_live() ? "1" : "0");
+    // a run that plays by itself (runtime/gfx/gfx_live.c) never takes the focus from what the user is doing
+    const bool take_focus = input_live() != 0;
+    SDL_SetHint(SDL_HINT_WINDOW_ACTIVATE_WHEN_SHOWN, take_focus ? "1" : "0");
+    if (!SDL_Init(SDL_INIT_VIDEO)) {
+        port_log("host: SDL_Init failed: %s\n", SDL_GetError());
+        return 0;
+    }
+    const SDL_DisplayMode *mode = SDL_GetDesktopDisplayMode(SDL_GetPrimaryDisplay());
+    if (!g_win_w && !g_scale) g_fit = true; // full screen leaves for the fit window
+    // the size it is created at is a first guess (the chrome is not known yet); place_window settles it
+    int first_w = 0, first_h = 0;
+    client_size(work_area(nullptr), 0, 0, &first_w, &first_h);
+    g_title = title;
+    g_window = SDL_CreateWindow(title, first_w, first_h, SDL_WINDOW_HIGH_PIXEL_DENSITY | SDL_WINDOW_RESIZABLE |
+                                                             (g_windowed ? 0 : SDL_WINDOW_FULLSCREEN) |
+                                                             (take_focus ? 0 : SDL_WINDOW_NOT_FOCUSABLE));
+    if (!g_window) {
+        port_log("host: SDL_CreateWindow failed: %s\n", SDL_GetError());
+        return 0;
+    }
+    controls::prepare_layout();
+    host::menu_attach(host_window_hwnd());
+    host::menu_show(g_windowed);
+    if (g_windowed) place_window(); // the client area under the bar, the whole window inside the work area
+    // to the front with the focus, for the keyboard (not for a run that plays by itself: raising takes the foreground)
+    if (take_focus && !SDL_RaiseWindow(g_window)) port_log("host: could not raise the window: %s\n", SDL_GetError());
+    int pw = 0, ph = 0;
+    SDL_GetWindowSizeInPixels(g_window, &pw, &ph);
+    *w = static_cast<unsigned>(pw);
+    *h = static_cast<unsigned>(ph);
+    *fullscreen = !g_windowed;
+    host::resolution_apply();
+    g_count_start = SDL_GetTicks();
+    if (mode)
+        port_log("gfx: desktop %dx%d @ %.2f Hz, %s %dx%d\n", mode->w, mode->h, static_cast<double>(mode->refresh_rate),
+                 g_windowed ? "window" : "full screen", pw, ph);
+    return 1;
+}
+
+extern "C" void *host_window_hwnd(void)
+{
+    if (!g_window) return nullptr;
+    return SDL_GetPointerProperty(SDL_GetWindowProperties(g_window), SDL_PROP_WINDOW_WIN32_HWND_POINTER, nullptr);
+}
+
+static void frame_counter(void)
+{
+    Uint64 now = SDL_GetTicks();
+    u32 blanks = port_vblank_count();
+    if (now - g_count_start < 1000) return;
+    double secs = static_cast<double>(now - g_count_start) / 1000.0;
+    if (!g_paused) host::counter_show(g_prefs.fps_counter, g_frames / secs, (blanks - g_count_blanks) / secs, port_console.tick_hz);
+    g_frames = 0;
+    g_count_start = now;
+    g_count_blanks = blanks;
+}
+
+extern "C" void host_window_frame(void)
+{
+    g_frames++;
+    if (!gfx_on_present_thread()) frame_counter();
+}
+
+extern "C" const char *host_window_state(void)
+{
+    if (!g_window) return "no window";
+    SDL_WindowFlags f = SDL_GetWindowFlags(g_window);
+    if (f & SDL_WINDOW_MINIMIZED) return "minimized";
+    if (f & SDL_WINDOW_OCCLUDED) return "covered";
+    if (!(f & SDL_WINDOW_INPUT_FOCUS)) return "not focused";
+    return (f & SDL_WINDOW_FULLSCREEN) ? "full screen" : "focused";
+}
+
+// The window thread applies titles queued by other threads at its next pump.
+extern "C" void host_window_title_extra(const char *extra)
+{
+    LONG next = g_extra_at ^ 1;
+    std::snprintf(g_extra[next], sizeof g_extra[next], "%s", extra ? extra : "");
+    InterlockedExchange(&g_extra_at, next);
+    LONG gen = InterlockedIncrement(&g_extra_gen);
+    if (g_window && GetCurrentThreadId() == g_pump_thread && !g_paused) { g_extra_shown = gen; set_title(title_extra()); }
+}
+
+// SDL owns text until the next poll. Only resizing touches the D3D context.
+static void pump_events()
+{
+    if (g_axis_hz) {
+        if (!g_axis_start) g_axis_start = SDL_GetTicksNS();
+        Uint64 due = (SDL_GetTicksNS() - g_axis_start) * g_axis_hz / 1000000000 + 1;
+        for (; g_axes < due; ++g_axes) {
+            SDL_Event axis{};
+            axis.type = SDL_EVENT_GAMEPAD_AXIS_MOTION;
+            axis.gaxis.value = static_cast<Sint16>(g_axes * 997);
+            if (!SDL_PushEvent(&axis)) break;
+        }
+    }
+    SDL_Event e;
+    while (SDL_PollEvent(&e)) {
+        if (g_axis_hz && e.type == SDL_EVENT_GAMEPAD_AXIS_MOTION && !e.gaxis.which && ++g_received % g_axis_hz == 0)
+            port_log("input stress: axis event %u\n", g_received);
+        host::bar_event(&e);
+        handle(e);
+    }
+    controls::tick();
+    if (g_window) host::bar_poll();
+}
+
+enum class Overlay { Scrub, Editor, Controls };
+static void run_modal(Overlay mode, const char *shot = nullptr)
+{
+    auto event = [](const void *ev) { handle(*static_cast<const SDL_Event *>(ev)); };
+    audio_hold(AUDIO_OVERLAY, 1);
+    gfx_lock();
+    controls::release();
+    if (mode == Overlay::Controls) host::controls_run(g_window, event);
+    else if (mode == Overlay::Scrub) rewind_ui(g_window, event, shot);
+    else level_edit_run(g_window, event);
+    gfx_unlock();
+    audio_hold(AUDIO_OVERLAY, 0);
+}
+extern "C" void rewind_modal(const char *shot) { run_modal(Overlay::Scrub, shot); }
+extern "C" void gfx_pump(void)
+{
+    if (gfx_batch_pump_later()) return;
+    if (!g_window) { if (g_axis_hz) pump_events(); return; }
+    g_pump_thread = GetCurrentThreadId();
+    if (!g_paused && (g_extra_gen != g_extra_shown || port_speed_gen() != g_speed_shown))
+        g_extra_shown = g_extra_gen, g_speed_shown = port_speed_gen(), set_title(title_extra());
+    frame_counter();
+    host::modal_pump(pump_events);
+    if (host::controls_wanted()) run_modal(Overlay::Controls);
+    if (level_edit_wanted()) run_modal(Overlay::Editor);
+    host::mouse_capture_sync(); /* the game turns mouse steer on and off between pumps */
+    host::fullscreen_pump(SDL_GetWindowID(g_window)); /* --window-toggle (host_fullscreen.cpp) */
+    for (SDL_Event e; g_paused;) if (SDL_WaitEventTimeout(&e, 100)) handle(e);
+}
+extern "C" void gfx_pump_mine(void) { if (g_window && GetCurrentThreadId() == g_pump_thread) gfx_pump(); } // pace.c: a slow Game speed
