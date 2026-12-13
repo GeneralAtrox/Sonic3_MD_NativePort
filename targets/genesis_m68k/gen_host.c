@@ -353,7 +353,8 @@ int port_main(int argc, char **argv)
         used = audio_stems_option(a, v);
         if (!used) used = port_addons_option(a, v);
         if (used < 0) return 2;
-        if (used || (used = input_live_option(a, v))) continue;
+        if (!used) used = input_live_option(a, v);
+        if (used) continue;
         if (v && !strcmp(a, "--menu-pick") && strcspn(v, "0123456789")) {
             char pick[256];
             snprintf(pick, sizeof pick, "1:%s", v);
@@ -370,11 +371,18 @@ int port_main(int argc, char **argv)
         else if (v && !strcmp(a, "--frames")) limit = (u32)strtoul(v, NULL, 10);
         else if (v && !strcmp(a, "--save-dir")) save_dir = v;
         else if (v && !strcmp(a, "--fixed-clock")) host_set_fixed_clock(atoi(v) != 0);
-        else if (!(used = port_menu_pick_option(a, v)) && !(used = input_option(a, v)) &&
-                 !(used = session_option(a, v)) && !(used = game_log_option(a, v)) &&
-                 !(used = scene_dump_option(a, v)) && !(used = cpu_present_option(a, v)) &&
-                 !(used = port_speed_option(a, v)) && !(used = pace_option(a, v)) &&
-                 !(used = save_state_test_option(a, v)) && !(used = play_stats_option(a, v))) {
+        else {
+            used = port_menu_pick_option(a, v);
+            if (!used) used = input_option(a, v);
+            if (!used) used = session_option(a, v);
+            if (!used) used = game_log_option(a, v);
+            if (!used) used = scene_dump_option(a, v);
+            if (!used) used = cpu_present_option(a, v);
+            if (!used) used = port_speed_option(a, v);
+            if (!used) used = pace_option(a, v);
+            if (!used) used = save_state_test_option(a, v);
+            if (!used) used = play_stats_option(a, v);
+            if (used) continue;
             if (!cart && i == argc-1 && a[0] != '-') cart = a;
             used = 1;
         }

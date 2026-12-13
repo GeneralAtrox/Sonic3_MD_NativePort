@@ -1,4 +1,4 @@
-# The only .md files here are documentation. Keep cartridges and builds elsewhere.
+# Only allow known source and documentation paths. Cartridges can also end in .md.
 *
 !*/
 !/.gitignore
@@ -7,6 +7,9 @@
 !/CMakeLists.txt
 !/LICENSE
 !/requirements.txt
+!/play.bat
+!/tools/play.ps1
+!/docs/showcase.png
 !/docs/*.md
 !/docs/data/*.csv
 !/docs/data/*.json
@@ -28,6 +31,7 @@
 **/__pycache__/
 **/build*/
 **/roms/
+**/saves/
 **/data/
 !/docs/data/
 **/gen_[0-9]*.c

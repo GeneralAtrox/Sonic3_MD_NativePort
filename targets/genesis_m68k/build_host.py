@@ -84,8 +84,9 @@ def main():
         os.environ["_CL_"] = " ".join(flags)
     args.roms = args.roms.resolve()
     args.sdl = args.sdl.resolve()
-    if Path.cwd().is_relative_to(KIT.parents[1]):
-        parser.error("Choose a build directory outside the checkout for private generated files")
+    if Path.cwd() == KIT.parents[1] or (Path.cwd().is_relative_to(KIT.parents[1])
+                                      and not Path.cwd().name.startswith("build")):
+        parser.error("Use the ignored build directory or a directory outside the checkout")
     roms = runpy.run_path(str(KIT/"addons/sonic3_widescreen/build.py"))["DIGESTS"]
     for region in args.regions:
         rom = args.roms / (region + ".md")

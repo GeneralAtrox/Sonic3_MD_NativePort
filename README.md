@@ -1,6 +1,17 @@
 # Sonic the Hedgehog 3 · Mega Drive / Genesis native port
 
-Build a Windows x64 player from source and your own legally obtained retail Sonic 3 cartridge dump. Europe, USA and Japan/Korea are supported. The source includes the 68000 translator, runtime, sound board, Windows host, widescreen add-on and verification tools. There is no playable download. You supply the ROM for both compilation and play.
+![Angel Island, Blue Spheres, Fire Breath and Hydrocity in widescreen](docs/showcase.png)
+
+## Quick Start (Windows x64)
+
+1. [Download the ZIP](https://github.com/GeneralAtrox/Sonic3_MD_NativePort/archive/refs/heads/main.zip) and extract it to a writable folder, or clone this repository.
+2. Double-click **`play.bat`** and select your own **Sonic the Hedgehog 3** ROM (Europe, USA or Japan/Korea). The launcher checks the cartridge, downloads SDL3, chips, ymfm and Capstone, builds the native player and starts the game.
+
+**First run** requires an internet connection, [Visual Studio 2022 or 2026 Build Tools](https://visualstudio.microsoft.com/visual-cpp-build-tools/) with **Desktop development with C++** (include the Windows SDK and C++ CMake tools), and [64-bit Python 3.11 or newer](https://www.python.org/downloads/windows/). The build can take a few minutes. Git and vcpkg are optional.
+
+**Next time**, double-click **`play.bat`** again. It remembers your choice and skips the build when the player and sources are unchanged. You can also drag a ROM onto the launcher, run `play.bat --choose-rom` to switch cartridges or use `play.bat --rebuild` to force a fresh build.
+
+Use a raw, headerless 2 MiB retail dump (`.md`, `.bin` or `.gen`). The launcher identifies the region by SHA-256, keeps the original intact and stores a local copy in `roms`. Saves and settings live in `saves\<Region>`. No ROM or game executable is included.
 
 ## Playing
 
@@ -13,26 +24,9 @@ Build a Windows x64 player from source and your own legally obtained retail Soni
 - **Audio stems** let you adjust individual sound sources. Opening menus or pausing ramps audio down and back up. The title bar keeps the controls under Input.
 - **Help → Copy agent prompt** (**F9**) writes a v2 scene report, screenshot and input recording for reproducing a problem. The report can contain local paths and command-line arguments. Review it before sharing. Headless runs leave the clipboard alone.
 
-## Build on Windows
+## Manual / Advanced Build
 
-Use Git, Visual Studio 2022 with Desktop development with C++ and a Windows SDK, Python 3.12, CMake 3.24 or newer, Ninja and an x64 SDL3 development installation. Tested with MSVC 14.44 and SDL 3.4.14. Use a Git checkout so the build can record its source revision.
-
-Run the following in an **x64 Native Tools Command Prompt** with Python, CMake, Ninja and vcpkg on PATH. Start in a writable parent directory. The example keeps all dependencies, builds, ROMs and user data outside the source checkout.
-
-```bat
-git clone https://github.com/GeneralAtrox/Sonic3_MD_NativePort.git
-git clone https://github.com/floooh/chips.git
-git -C chips checkout --detach 7ef8776f637a6424ac615da64de6b968b06de791
-git clone https://github.com/aaronsgiles/ymfm.git
-git -C ymfm checkout --detach 7c14828549bcfc0fde5347aa32518eb25386d68b
-vcpkg install sdl3:x64-windows --x-install-root="%CD%\deps"
-py -3.12 -m venv .venv
-call .venv\Scripts\activate.bat
-python -m pip install -r Sonic3_MD_NativePort\requirements.txt
-mkdir roms
-```
-
-Place the raw, headerless 2 MiB dump in `roms` with the corresponding name. Only the region you build is required. The build verifies the full SHA-256 before generating code. See the [cartridge identities](docs/data/headers.json) for the other releases studied.
+From the repository root in an **x64 Native Tools Command Prompt**, use CMake 3.24 or newer and Ninja. Put your own dump in `roms` with the matching filename. The manual build verifies the full [cartridge hash](docs/data/headers.json) before generating code.
 
 | Cartridge | Filename | REGIONS | Player |
 | --- | --- | --- | --- |
@@ -40,19 +34,26 @@ Place the raw, headerless 2 MiB dump in `roms` with the corresponding name. Only
 | USA (NTSC) | `USA.md` | `USA` | `USAplay.exe` |
 | Japan/Korea (NTSC) | `Japan.md` | `Japan` | `Japanplay.exe` |
 
-Build and test the USA version, then run it from the same prompt.
+These commands build, test and launch the USA player.
 
 ```bat
-cmake -S Sonic3_MD_NativePort -B build -G Ninja -DREGIONS=USA ^
-  -DROMS="%CD%\roms" -DSDL3_ROOT="%CD%\deps\x64-windows" ^
-  -DCHIPS="%CD%\chips\chips" -DYM="%CD%\ymfm\src"
+python -m venv build\venv
+call build\venv\Scripts\activate.bat
+python -m pip install -r requirements.txt
+cmake -S . -B build -G Ninja -DREGIONS=USA -DROMS="%CD%\roms"
 cmake --build build
 ctest --test-dir build --output-on-failure
 mkdir saves\USA
 build\runtime\USAplay.exe --rom "%CD%\roms\USA.md" --data-directory "%CD%\saves\USA"
 ```
 
-Use a fresh build directory when changing regions. Use `"-DREGIONS=Europe;USA;Japan"` for all three. For another region change the executable, ROM and save directory together. If SDL3 is already installed, set `SDL3_ROOT` to the directory containing `include\SDL3`, `lib\SDL3.lib` and `bin\SDL3.dll`.
+Use `"-DREGIONS=Europe;USA;Japan"` for all three. Use a fresh build directory when changing the manual region list. Match the player, ROM and save directory to the same region.
+
+CMake checks SHA-256 hashes and extracts the pinned dependencies under `build\_deps`. To use local copies, add any of these options to the configure command.
+
+- `-DSDL3_ROOT="..."` points to a prefix containing `include\SDL3`, `lib\SDL3.lib` and `bin\SDL3.dll` (tested with SDL 3.4.14 x64).
+- `-DCHIPS="..."` points to the [chips](https://github.com/floooh/chips/tree/7ef8776f637a6424ac615da64de6b968b06de791/chips) directory containing `z80.h`.
+- `-DYM="..."` points to the [ymfm src](https://github.com/aaronsgiles/ymfm/tree/7c14828549bcfc0fde5347aa32518eb25386d68b/src) directory containing `ymfm_opn.cpp`.
 
 The builder reads the [instruction address index](targets/genesis_m68k/sonic3_offsets.txt) and translates instructions from your ROM into C blocks. An interpreter handles uncovered instructions. Keep the generated sources, binaries, captures, saves and recordings private. MSVC builds with `/W4 /WX`. External chip headers, upstream ymfm and vendored Dear ImGui have scoped warning exceptions. See [audio dependencies and licenses](targets/genesis_m68k/audio/README.md) and the [Dear ImGui license](port/base/third_party/imgui/LICENSE.txt).
 
